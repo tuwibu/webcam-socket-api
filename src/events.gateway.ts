@@ -22,11 +22,12 @@ type RecState = {
   startedAt: number;
   chunks: number;
   bytes: number;
+  seq: number; // số thứ tự chunk để client phát theo đúng thứ tự
 };
 
 @WebSocketGateway({
   cors: { origin: '*' },
-  maxHttpBufferSize: 1e8, // 100MB/chunk cho an toàn
+  maxHttpBufferSize: 1e8, // 100MB/chunk cho an toàn (tùy chỉnh theo nhu cầu)
 })
 export class EventsGateway
   implements OnGatewayInit, OnGatewayConnection, OnGatewayDisconnect
@@ -36,10 +37,10 @@ export class EventsGateway
 
   private readonly logger = new Logger(EventsGateway.name);
 
-  // Mỗi client có một rec state khi đang ghi
+  // Trạng thái ghi của từng client
   private recordings = new Map<string, RecState>();
 
-  // ====== Lifecycle của gateway ======
+  // ====== Lifecycle ======
   afterInit(server: Server) {
     this.logger.log('Gateway initialized');
   }
@@ -49,46 +50,47 @@ export class EventsGateway
       (client.handshake.headers['x-forwarded-for'] as string)?.split(',')[0]?.trim() ||
       client.handshake.address;
     this.logger.log(`Client connected: ${client.id} from ${ip}`);
-    // Bạn có thể gửi ping/handshake tại đây nếu cần
     client.emit('server_welcome', { msg: 'Connected to NestJS Socket.IO' });
   }
 
   handleDisconnect(client: Socket) {
     this.logger.warn(`Client disconnected: ${client.id}`);
-    // Nếu client rớt giữa chừng mà còn file đang mở, đóng lại cho chắc
+
+    // Nếu còn file mở, đóng lại
     const rec = this.recordings.get(client.id);
     if (rec) {
       try {
         rec.writeStream.end();
       } catch {}
       this.recordings.delete(client.id);
-      this.logger.warn(
-        `Recording state cleaned for ${client.id} (unexpected disconnect)`,
-      );
+      this.logger.warn(`Recording state cleaned for ${client.id} (disconnect)`);
+
+      // Phát tín hiệu "end" cho các client khác biết stream này dừng đột ngột
+      client.broadcast.emit('streaming', {
+        type: 'end',
+        clientId: client.id,
+        reason: 'disconnect',
+        webmPath: rec.webmPath,
+        mp4Path: null,
+      });
     }
   }
 
-  // ====== Events tuỳ chỉnh ======
+  // ====== Tuỳ chọn event khác (không cần rooms) ======
   @SubscribeMessage('register')
   onRegister(@ConnectedSocket() client: Socket, @MessageBody() who: string) {
     this.logger.log(`[register] ${client.id} -> ${who}`);
   }
 
-  // Nếu còn dùng kênh message (không bắt buộc)
-  @SubscribeMessage('message')
-  onSignaling(@ConnectedSocket() client: Socket, @MessageBody() msg: any) {
-    this.logger.debug(`[message] from ${client.id}: ${JSON.stringify(msg)?.slice(0, 200)}`);
-    client.broadcast.emit('message', msg);
-  }
+  // ====== Ghi video + Broadcast qua kênh 'streaming' ======
 
-  // ---- Ghi video từ MediaRecorder ----
   @SubscribeMessage('video-start')
   onVideoStart(
     @ConnectedSocket() client: Socket,
     @MessageBody()
     body: {
-      filename?: string; // không bắt buộc
-      mime?: string; // ví dụ "video/webm;codecs=vp8"
+      filename?: string; // optional
+      mime?: string;     // ví dụ "video/webm;codecs=vp8"
     },
   ) {
     const recDir = path.join(process.cwd(), 'recordings');
@@ -122,12 +124,23 @@ export class EventsGateway
       startedAt: Date.now(),
       chunks: 0,
       bytes: 0,
+      seq: 0,
     });
 
+    // Trả ACK riêng cho client gửi
     client.emit('video-ack', { ok: true, step: 'start', webmPath });
+
+    // **Broadcast** cho TẤT CẢ socket KHÁC biết stream này bắt đầu
+    client.broadcast.emit('streaming', {
+      type: 'start',
+      clientId: client.id,
+      filename: path.basename(webmPath),
+      mime: body?.mime || 'video/webm',
+      ts: Date.now(),
+    });
   }
 
-  // chunk là binary (ArrayBuffer) -> ở Node sẽ là Buffer
+  // chunk là binary Buffer (Socket.IO hỗ trợ binary)
   @SubscribeMessage('video-chunk')
   onVideoChunk(
     @ConnectedSocket() client: Socket,
@@ -143,8 +156,18 @@ export class EventsGateway
     rec.writeStream.write(chunk);
     rec.chunks += 1;
     rec.bytes += chunk.length;
+    rec.seq += 1;
 
-    // Log định kỳ để không spam (vd mỗi 30 chunk)
+    // **Broadcast chunk** ra kênh 'streaming' (ngoại trừ người gửi)
+    client.broadcast.emit('streaming', {
+      type: 'chunk',
+      clientId: client.id,
+      seq: rec.seq,        // giúp client phát đúng thứ tự
+      size: chunk.length,  // thông tin phụ
+      data: chunk,         // BINARY ~ chính là dữ liệu video
+    });
+
+    // Log định kỳ để tránh spam
     if (rec.chunks % 30 === 0) {
       const sec = Math.max(1, (Date.now() - rec.startedAt) / 1000);
       const mb = (rec.bytes / (1024 * 1024)).toFixed(2);
@@ -181,36 +204,34 @@ export class EventsGateway
       )}s avg=${avgMbps}Mbps chunks=${rec.chunks}`,
     );
 
+    // **Broadcast** cho TẤT CẢ socket KHÁC biết stream đã kết thúc (webm có sẵn)
+    client.broadcast.emit('streaming', {
+      type: 'end',
+      clientId: client.id,
+      webmPath: rec.webmPath,
+      mp4Path: null, // sẽ gửi thêm sự kiện 'mp4' sau nếu convert
+    });
+
     if (!body.toMp4) {
       client.emit('video-ack', { ok: true, step: 'end', webmPath: rec.webmPath });
       return;
     }
 
-    // Convert sang MP4 bằng ffmpeg (yêu cầu máy chủ có ffmpeg)
-    // Re-encode để tương thích rộng: h264 + aac
+    // Convert sang MP4 bằng ffmpeg
     const args = [
       '-y',
-      '-fflags',
-      '+genpts',
-      '-i',
-      rec.webmPath,
-      '-c:v',
-      'libx264',
-      '-preset',
-      'veryfast',
-      '-crf',
-      '23',
-      '-pix_fmt',
-      'yuv420p',
-      '-c:a',
-      'aac',
-      '-movflags',
-      '+faststart',
+      '-fflags', '+genpts',
+      '-i', rec.webmPath,
+      '-c:v', 'libx264',
+      '-preset', 'veryfast',
+      '-crf', '23',
+      '-pix_fmt', 'yuv420p',
+      '-c:a', 'aac',
+      '-movflags', '+faststart',
       rec.mp4Path,
     ];
 
     this.logger.log(`[ffmpeg] start: ${args.join(' ')}`);
-
     const ff = spawn('ffmpeg', args);
 
     ff.stdout.on('data', (d) => this.logger.debug(`[ffmpeg][stdout] ${d.toString()}`));
@@ -223,7 +244,14 @@ export class EventsGateway
     ff.on('close', (code) => {
       if (code === 0) {
         this.logger.log(`[ffmpeg] done -> ${rec.mp4Path}`);
+        // ACK riêng cho client gửi
         client.emit('video-ack', { ok: true, step: 'mp4', mp4Path: rec.mp4Path });
+        // **Broadcast** thông báo MP4 đã sẵn sàng cho TẤT CẢ socket KHÁC
+        client.broadcast.emit('streaming', {
+          type: 'mp4',
+          clientId: client.id,
+          mp4Path: rec.mp4Path,
+        });
       } else {
         this.logger.error(`[ffmpeg] exit code ${code}`);
         client.emit('video-ack', { ok: false, step: 'mp4', code });
