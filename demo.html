@@ -1,0 +1,55 @@
+<!doctype html>
+<html>
+  <head>
+    <meta charset="utf-8" />
+    <title>Socket.IO Client Test</title>
+    <!-- Socket.IO client v4 -->
+    <script src="https://cdn.socket.io/4.7.5/socket.io.min.js"></script>
+  </head>
+  <body>
+    <h1>Socket.IO Client</h1>
+    <button id="btnPing">Ping</button>
+    <button id="btnSendData">Send Data</button>
+    <button id="btnChat">Send Chat</button>
+
+    <pre id="log"></pre>
+
+    <script>
+      const log = (v) => {
+        const el = document.getElementById('log');
+        el.textContent += `${JSON.stringify(v)}\n`;
+      };
+
+      // kết nối tới server nest
+      const socket = io('http://localhost:3000', {
+        transports: ['websocket'],
+      });
+
+      socket.on('connect', () => log({ event: 'connect', id: socket.id }));
+      socket.on('disconnect', (reason) => log({ event: 'disconnect', reason }));
+
+      socket.on('server_welcome', (data) => log({ event: 'server_welcome', data }));
+      socket.on('pong', (data) => log({ event: 'pong', data }));
+      socket.on('broadcast_data', (data) => log({ event: 'broadcast_data', data }));
+      socket.on('chat_message', (data) => log({ event: 'chat_message', data }));
+
+      document.getElementById('btnPing').onclick = () => {
+        socket.emit('ping');
+      };
+
+      document.getElementById('btnSendData').onclick = () => {
+        socket.emit('send_data', {
+          foo: 'bar',
+          time: new Date().toISOString(),
+        });
+      };
+
+      document.getElementById('btnChat').onclick = () => {
+        socket.emit('chat', {
+          user: 'duong',
+          message: 'hello from browser',
+        });
+      };
+    </script>
+  </body>
+</html>
